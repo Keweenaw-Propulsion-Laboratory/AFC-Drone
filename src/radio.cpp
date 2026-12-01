@@ -410,7 +410,12 @@ void update() {
             memcpy(frame, &packet.message, sizeof(Message));
 
             radio.setHeaderId(header.msgNum);
-            radio.setHeaderFlags(header.packetType);
+            // Clear all eight bits before setting the type. RadioHead's
+            // default clear mask is only the low nibble (0x0F), so once
+            // TIME_PONG (16 = 0x10) had been sent, bit 4 stuck and every later
+            // packet went out as type + 16: STATUS0 as 17, and so on, which
+            // the base station and dashboard do not recognise.
+            radio.setHeaderFlags(header.packetType, 0xFF);
 
             // Nothing else is on the air (mode is not Tx), so the next
             // PacketSent is this packet's.
