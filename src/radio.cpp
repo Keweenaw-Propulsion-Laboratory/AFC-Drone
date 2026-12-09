@@ -1,5 +1,6 @@
 #include "radio.h"
 #include "Arduino.h"
+#include <cstdarg>
 #include <cstring>
 #include "circular_buffer.h"
 #include <cstdint>
@@ -138,6 +139,49 @@ static void handleConfig(Message msg);
 /** Adds message to radio queue */
 static void sendMessage(Message data, MessageType type);
 
+// MARK: Health monitoring state
+//
+// Written to the SD log through Logger::note() (and echoed over USB), because
+// the vehicle normally runs with no USB host attached. See checkHealth().
+
+/** A packet of this size is on the air for a few ms; anything past this is a fault. */
+static constexpr uint32_t TX_TIMEOUT_MS = 100;
+/** How often the module's registers are read back and compared to what we set. */
+static constexpr uint32_t HEALTH_INTERVAL_MS = 1000;
+/** How often a one-line radio summary goes to the log. */
+static constexpr uint32_t SUMMARY_INTERVAL_MS = 5000;
+/** No packet received for this long is noted once, until one arrives again. */
+static constexpr uint32_t RX_SILENT_MS = 2000;
+/** Minimum spacing between recovery attempts while the module stays broken. */
+static constexpr uint32_t REINIT_RETRY_MS = 1000;
+/** RegVersion of a working RFM69 / SX1231. */
+static constexpr uint8_t RFM69_VERSION = 0x24;
+
+static uint32_t txStartMs = 0;      /** millis() when the packet now on the air was started */
+static uint32_t txCount = 0;        /** Packets handed to the module since boot */
+static uint32_t rxCount = 0;        /** Packets received since boot */
+static uint32_t lastRxMs = 0;       /** millis() of the last packet received */
+static bool rxSilentNoted = false;  /** RX_SILENT_MS has been noted and not yet cleared */
+static uint16_t txTimeouts = 0;     /** Transmissions that never reported PacketSent */
+static uint16_t configLosses = 0;   /** Times the module was found with its config gone */
+static uint16_t reinits = 0;        /** Successful recovery resets */
+static bool radioFaulted = false;   /** Module needs a reset before it is used again */
+static uint32_t lastReinitMs = 0;
+static uint32_t lastHealthMs = 0;
+static uint32_t lastSummaryMs = 0;
+
+/**
+ * Registers that hold settings we write and that a module reset returns to
+ * their defaults: carrier frequency (3 bytes) and PA level. Read back right
+ * after configuration; any later mismatch means the module lost power or reset.
+ */
+static uint32_t expectedSignature = 0;
+
+static bool applyConfig();
+static uint32_t readSignature();
+static void checkHealth(uint32_t now);
+static void radioNote(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
+
 
 // MARK: Setup
 /**
@@ -202,25 +246,17 @@ bool setup() {
             break;
 
         case SetupStates::SET_CONFIG : {
-                if (!radio.setFrequency(RF69_FREQ)){
+                if (!applyConfig()){
                     // ErrorHandler::addError(ErrorHandler::radioFreqSetFail);
                     USB::sendText("failed to set radio freq");
                     return false;
                 }
 
-                // Encryption key must match the receiver (16 bytes exactly)
-                uint8_t key[] = { 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
-                                0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08};
-                radio.setEncryptionKey(key);  
-
-                radio.setTxPower(Configs::get().txPowerDbm, true); // 20 dbm , Enable high power antenna.
-                // Power range is between 14 and 20dbm. 
-                // This is the high power variant and we need to enable the high power antenna. 
-                
                 // Hardware is configured, which is as far as the boot state
                 // machine needs to get. Finding the base station is stage 2 and
                 // continues in the background from update().
                 setupState = SetupStates::COMPLETE;
+                lastRxMs = millis(); // Silence is measured from here, not from boot
                 return true;
         }
             break;
@@ -290,6 +326,16 @@ void update() {
     // Only run radio if setup has been completed. 
     if (Radio::setupComplete()) {
 
+        // Detect a stuck transmitter or a module that has reset, note it in
+        // the SD log, and reset the module. Nothing below may touch the radio
+        // while it is faulted.
+        // Debug mode only, so a normal build behaves exactly as before.
+        if (Configs::get().debugMode) {
+            checkHealth(now);
+            if (radioFaulted)
+                return;
+        }
+
         // Stage 2: keep looking for the base station. Runs alongside normal
         // traffic and never gates arming or the control loop.
         updateLink();
@@ -306,6 +352,14 @@ void update() {
             const uint32_t rxUs = radio.lastRxUs();
 
             if( radio.recv(buffer, &len) ) { // Get message from radio
+                rxCount++;
+                if (rxSilentNoted && Configs::get().debugMode) {
+                    radioNote("RADIO RX RESUMED after %lums",
+                              static_cast<unsigned long>(now - lastRxMs));
+                    rxSilentNoted = false;
+                }
+                lastRxMs = now;
+
                 int16_t newRssi = radio.lastRssi();
 
                 if (!rollingRssiInitialized) {
@@ -428,6 +482,8 @@ void update() {
             }
 
             radio.send(frame, sizeof(frame)); // Non-blocking transmit start
+            txStartMs = now;
+            txCount++;
             if (Configs::get().usbRelayEnabled) {
                 USB::radioRelay(packet.message, packet.type, header.msgNum,
                                 USB::RadioDirection::SENT);
@@ -475,6 +531,181 @@ static void sendMessageFirst(Message data, MessageType type) {
     }
 
     txBuffer.push_front({data, type});
+}
+
+// MARK: Health monitoring
+
+/** Logger::note() with printf formatting, echoed over USB for bench use. */
+static void radioNote(const char* fmt, ...) {
+    char text[64]; // Logger::note() keeps at most 64 characters
+    va_list args;
+    va_start(args, fmt);
+    vsnprintf(text, sizeof(text), fmt, args);
+    va_end(args);
+    Logger::note(text);
+    USB::sendText(text);
+}
+
+/** Frequency, encryption key and power: everything setup writes after init(). */
+static bool applyConfig() {
+    if (!radio.setFrequency(RF69_FREQ))
+        return false;
+
+    // Encryption key must match the receiver (16 bytes exactly)
+    uint8_t key[] = { 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
+                    0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08};
+    radio.setEncryptionKey(key);
+
+    radio.setTxPower(Configs::get().txPowerDbm, true); // 20 dbm , Enable high power antenna.
+    // Power range is between 14 and 20dbm.
+    // This is the high power variant and we need to enable the high power antenna.
+
+    expectedSignature = readSignature();
+    return true;
+}
+
+/** FRF MSB/MID/LSB and PA level packed into one word. See expectedSignature. */
+static uint32_t readSignature() {
+    return (static_cast<uint32_t>(radio.spiRead(RH_RF69_REG_07_FRFMSB)) << 24) |
+           (static_cast<uint32_t>(radio.spiRead(RH_RF69_REG_08_FRFMID)) << 16) |
+           (static_cast<uint32_t>(radio.spiRead(RH_RF69_REG_09_FRFLSB)) << 8) |
+            static_cast<uint32_t>(radio.spiRead(RH_RF69_REG_11_PALEVEL));
+}
+
+/**
+ * Hardware reset and full reconfiguration. Blocks for about 25 ms, which only
+ * delays loop() work; the control loop runs from its timer interrupt.
+ */
+static bool reinitRadio() {
+    detachInterrupt(digitalPinToInterrupt(RFM69_INT));
+    digitalWrite(RFM69_RST, HIGH);
+    delay(10);
+    digitalWrite(RFM69_RST, LOW);
+    delay(10);
+
+    // init() puts the module in idle and re-attaches RadioHead's own handler.
+    if (!radio.init())
+        return false;
+    radio.attachTimedInterrupt();
+    if (!applyConfig())
+        return false;
+
+    // Whatever was on the air never finished; its t3 will never arrive.
+    pongInFlight = false;
+    lastTxTime = millis();
+    return true;
+}
+
+/**
+ * Runs every loop() pass while the radio is set up AND Configs debugMode is
+ * on; with debug mode off none of this monitoring or recovery runs.
+ *
+ * - A transmission that outlives TX_TIMEOUT_MS: read the module's state and
+ *   note why PacketSent never reached us, then reset the module.
+ * - Once a second: read back the registers we configured. A mismatch means the
+ *   module reset itself (power dip) without us being told.
+ * - Notes when reception goes silent and when it comes back, and a summary
+ *   every SUMMARY_INTERVAL_MS.
+ *
+ * Diagnosis of a stuck transmit, in the order it is checked:
+ *   NO SPI       RegVersion is not 0x24: module unpowered, dead, or SPI wiring.
+ *   CFG LOST     Module answers but frequency/power are back to defaults: it
+ *                reset mid-flight, most likely a supply brownout.
+ *   IRQ MISSED   PacketSent is set and DIO0 is high at pin 40, but the ISR
+ *                never ran: the rising edge was lost.
+ *   DIO0 LOW     PacketSent is set but pin 40 reads low: DIO0 not reaching the
+ *                Teensy (wiring) or mapped to another event.
+ *   LEFT TX      Module is no longer in TX and never set PacketSent.
+ *   STILL TX     Module still in TX with nothing sent: PA/supply problem.
+ */
+static void checkHealth(uint32_t now) {
+    // Already broken: retry the reset at a fixed cadence until it takes.
+    if (radioFaulted) {
+        if (now - lastReinitMs < REINIT_RETRY_MS)
+            return;
+        lastReinitMs = now;
+        if (reinitRadio()) {
+            radioFaulted = false;
+            reinits++;
+            radioNote("RADIO REINIT OK #%u", reinits);
+        } else {
+            radioNote("RADIO REINIT FAILED v=%02X",
+                      radio.spiRead(RH_RF69_REG_10_VERSION));
+        }
+        return;
+    }
+
+    bool fault = false;
+
+    if (radio.mode() == RHGenericDriver::RHModeTx && now - txStartMs > TX_TIMEOUT_MS) {
+        txTimeouts++;
+        const uint8_t version = radio.spiRead(RH_RF69_REG_10_VERSION);
+        const uint8_t opMode = radio.spiRead(RH_RF69_REG_01_OPMODE);
+        const uint8_t irq1 = radio.spiRead(RH_RF69_REG_27_IRQFLAGS1);
+        const uint8_t irq2 = radio.spiRead(RH_RF69_REG_28_IRQFLAGS2);
+        const uint8_t dioMap = radio.spiRead(RH_RF69_REG_25_DIOMAPPING1);
+        const int dio0 = digitalRead(RFM69_INT);
+        const uint32_t signature = readSignature();
+
+        radioNote("RADIO TX STUCK %lums op=%02X i1=%02X i2=%02X map=%02X dio0=%d",
+                  static_cast<unsigned long>(now - txStartMs), opMode, irq1, irq2,
+                  dioMap, dio0);
+
+        const char* cause;
+        if (version != RFM69_VERSION) {
+            cause = "NO SPI";
+        } else if (signature != expectedSignature) {
+            cause = "CFG LOST";
+            configLosses++;
+        } else if ((irq2 & RH_RF69_IRQFLAGS2_PACKETSENT) && dio0) {
+            cause = "IRQ MISSED";
+        } else if (irq2 & RH_RF69_IRQFLAGS2_PACKETSENT) {
+            cause = "DIO0 LOW";
+        } else if ((opMode & RH_RF69_OPMODE_MODE) != RH_RF69_OPMODE_MODE_TX) {
+            cause = "LEFT TX";
+        } else {
+            cause = "STILL TX";
+        }
+        radioNote("RADIO DIAG %s #%u v=%02X sig=%08lX/%08lX mV=%lu", cause, txTimeouts,
+                  version, static_cast<unsigned long>(signature),
+                  static_cast<unsigned long>(expectedSignature),
+                  static_cast<unsigned long>(Battery::getVoltage() * 1000.0f));
+        fault = true;
+    } else if (now - lastHealthMs >= HEALTH_INTERVAL_MS) {
+        lastHealthMs = now;
+        const uint8_t version = radio.spiRead(RH_RF69_REG_10_VERSION);
+        const uint32_t signature = readSignature();
+        if (version != RFM69_VERSION || signature != expectedSignature) {
+            configLosses++;
+            radioNote("RADIO CFG LOST #%u v=%02X sig=%08lX/%08lX mV=%lu", configLosses,
+                      version, static_cast<unsigned long>(signature),
+                      static_cast<unsigned long>(expectedSignature),
+                      static_cast<unsigned long>(Battery::getVoltage() * 1000.0f));
+            fault = true;
+        }
+    }
+
+    if (fault) {
+        radioFaulted = true;
+        lastReinitMs = now - REINIT_RETRY_MS; // First reset attempt right away
+        checkHealth(now);
+        return;
+    }
+
+    if (!rxSilentNoted && now - lastRxMs >= RX_SILENT_MS) {
+        rxSilentNoted = true;
+        radioNote("RADIO RX SILENT %lums mode=%d q=%u",
+                  static_cast<unsigned long>(now - lastRxMs),
+                  static_cast<int>(radio.mode()), txBuffer.size());
+    }
+
+    if (now - lastSummaryMs >= SUMMARY_INTERVAL_MS) {
+        lastSummaryMs = now;
+        radioNote("RADIO tx=%lu rx=%lu q=%u dr=%u rssi=%d mV=%lu",
+                  static_cast<unsigned long>(txCount), static_cast<unsigned long>(rxCount),
+                  txBuffer.size(), txDropped, avgRSSI,
+                  static_cast<unsigned long>(Battery::getVoltage() * 1000.0f));
+    }
 }
 
 // MARK: Clock sync

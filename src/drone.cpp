@@ -90,6 +90,59 @@ static void logTransition(States from, States to) {
     Logger::note(text);
 }
 
+#if defined(__IMXRT1062__)
+/** Print sink that notes each line to the SD log (Logger::note keeps 64 chars). */
+class NotePrinter : public Print {
+public:
+    size_t write(uint8_t c) override {
+        if (c == '\r') return 1;
+        if (c == '\n') { emit(); return 1; }
+        if (len == sizeof(line) - 1) emit();
+        line[len++] = static_cast<char>(c);
+        return 1;
+    }
+    void emit() {
+        if (len == 0) return;
+        line[len] = '\0';
+        Logger::note(line);
+        len = 0;
+    }
+private:
+    char line[64];
+    size_t len = 0;
+};
+#endif
+
+/**
+ * Debug mode only: record why the Teensy last reset, and any fault report the
+ * previous run left behind, in the SD log. With no USB host attached this is
+ * the only way to tell a brownout or crash from a clean power-up.
+ */
+static void logResetCause() {
+#if defined(__IMXRT1062__)
+    // Read before CrashReport, which clears SRC_SRSR once it has printed it.
+    const uint32_t srsr = SRC_SRSR;
+    char text[64];
+    snprintf(text, sizeof(text), "RESET SRSR=%03lX%s%s%s%s%s",
+             static_cast<unsigned long>(srsr & 0x1FF),
+             (srsr & SRC_SRSR_IPP_RESET_B) ? " POWER" : "",
+             (srsr & SRC_SRSR_LOCKUP_SYSRESETREQ) ? " SOFT/LOCKUP" : "",
+             (srsr & SRC_SRSR_IPP_USER_RESET_B) ? " BUTTON" : "",
+             (srsr & (SRC_SRSR_WDOG_RST_B | SRC_SRSR_WDOG3_RST_B)) ? " WATCHDOG" : "",
+             (srsr & SRC_SRSR_TEMPSENSE_RST_B) ? " OVERTEMP" : "");
+    Logger::note(text);
+
+    if (CrashReport) {
+        Logger::note("CRASHREPORT from previous run:");
+        NotePrinter printer;
+        CrashReport.printTo(printer); // Also clears the saved report
+        printer.emit();
+    } else {
+        SRC_SRSR = SRC_SRSR; // Clear, so the next boot reports only its own cause
+    }
+#endif
+}
+
 /**
  * ISR fired by the hardware timer at CONTROL_LOOP_HZ.
  *
@@ -371,6 +424,10 @@ bool startup() {
         // Setup logging to SD card. Not a system failure on fault. Handles its own message.
         if(Logger::setup() && Logger::setupComplete()) {
             USB::sendText("DRONE: SD LOGGING SETUP SUCESS");
+        }
+
+        if (Configs::get().debugMode) {
+            logResetCause();
         }
 
         if(!Battery::setup()) {
