@@ -1,113 +1,214 @@
 ## Battery Monitor Use Case
 
-The Battery Monitor module tracks the voltage of the 4S LiPo pack powering the flight
-computer and classifies it into a coarse state that flight software can act on.
-It samples a Teensy analog input at 12-bit resolution through a 5:1 resistor divider,
-converts the reading to pack voltage, smooths it, and maps it onto a percentage across
-a fixed voltage window (13.09V to 16.50V). Those levels become discrete `BatteryStates` values (`MAXIMUM`,
+The Battery Monitor module samples the 4S LiPo pack voltage and an optional
+ACS72981LLRATR-100U3 current sensor through separate 12-bit analog inputs. It
+maintains independent rolling averages for voltage and current. Only voltage feeds
+the existing percentage map and `BatteryStates` classification (`MAXIMUM`,
 `MIDPOINT`, `LOW_BATTERY`, `CRITICAL_BATTERY`, or `FAULT_ERROR`).
 
-`Battery::update()` is called every pass from `loop()` and self-throttles its ADC
-sampling; `Battery::getVoltage()` returns the cached rolling average rather than
-triggering a fresh conversion, so voltage, percentage, and state are always mutually
-consistent within one sample.
+`Battery::update()` is called every pass from `loop()` and samples each configured
+input at most once every 10 ms. Both getters return cached values and do not trigger
+an ADC conversion. Voltage, percentage and battery state use the same voltage sample.
 
 > [!IMPORTANT]
-> **`BATTERY_PIN` is currently `-1` (unassigned).** Until a real analog pin is set in
-> [`src/battery.cpp`](../../src/battery.cpp), `Battery::setup()` reports the problem
-> over USB and leaves the module uninitialized. In that state `getVoltage()` returns
-> `0.0V`, `setupComplete()` returns false, and `getBatteryState()` returns
-> `FAULT_ERROR`. No real battery data is produced.
+> **Voltage is assigned to `PIN_A9`; `CURRENT_PIN` is `-1` (unassigned).** Setup
+> reports the unassigned current pin over USB and skips current ADC reads. Voltage
+> monitoring operates independently. Until current is configured and a usable sample
+> is taken, `getCurrent()` returns `0.0 A` and `isCurrentValid()` returns false.
 
-## Hardware
+## Voltage Hardware and Conversion
 
-The Teensy 4.1 ADC reference is **fixed at 3.3V** — `analogReference()` is a no-op on
-this core. A 4S pack reaches 16.8V fully charged, so it is measured through a
-**5:1 resistor divider** built from 10k resistors:
+The Teensy 4.1 analog input range is 0-3.3 V; `analogReference()` has no effect on
+this board. Do not drive an analog input above 3.3 V. See the
+[PJRC analog input reference](https://www.pjrc.com/store/teensy41.html#analog).
+A 4S pack reaches 16.8 V fully charged, so the voltage input uses this divider:
 
 ```
    Pack +
       |
-     10k  ┐
-      |   |
-     10k  |
-      |   ├─ R1 = 40k  (four 10k in series)
-     10k  |
-      |   |
-     10k  ┘
+   R2 = 49,800 ohms (upper, measured; nominally 50k)
       |
-      ├────────────>  ANALOG PIN      3.30 V when the pack is at 16.50 V
+      +────────────>  PIN_A9       about 2.805 V at a 16.8 V pack
       |
-     10k  ─ R2 = 10k
+   R1 = 9,980 ohms (lower, measured; nominally 10k)
       |
      GND  (common with Pack -)
 ```
 
-* **R1 (high side):** 40kΩ — four 10kΩ resistors in series
-* **R2 (low side):** 10kΩ
-* **Ratio:** (R1 + R2) / R2 = 50k / 10k = **5.00:1**
+The resistor names match `battery.cpp`: **R1 is the lower resistor and R2 is the
+upper resistor**. Use the measured resistances of the fitted hardware.
+
+### Variables
+
+| Variable | Value | Meaning |
+| :--- | :--- | :--- |
+| `BATTERY_PIN` | `PIN_A9` | Voltage divider analog input |
+| `ADC_RESOLUTION_BITS` | 12 | Shared ADC output resolution |
+| `ADC_STEPS` | `(1 << ADC_RESOLUTION_BITS) - 1` = 4095 | Maximum ADC code |
+| `V_REF` | 3.3 V | ADC reference used for conversion |
+| `R1` | 9,980 ohms | Lower resistor, input to ground |
+| `R2` | 49,800 ohms | Upper resistor, battery positive to input |
+| `DIVIDER_RATIO` | `(R1 + R2) / R1` = approximately 5.990 | Recovers pack voltage from pin voltage |
+
+### Formulas
+
+```text
+pinVoltage = packVoltage * R1 / (R1 + R2)
+DIVIDER_RATIO = (R1 + R2) / R1
+voltage = (float(rawValue) / ADC_STEPS) * V_REF * DIVIDER_RATIO
+```
+
+The cast to `float` must happen before division to retain fractional ADC values.
+`V_REF` is the ADC reference, not the pack voltage or percentage-map ceiling.
 
 | Quantity | Value | Note |
 | :--- | :--- | :--- |
-| Divider output at 16.50V | 3.300V | Exactly the ADC reference |
-| Maximum measurable pack voltage | 16.50V | 3.3V × 5.00 |
-| ADC resolution at the pack | ~4.03mV per LSB | 3.3V / 4095, referred through the divider |
-| Quiescent drain | 330µA at 16.5V | ~7.9mAh per day, continuous |
-| Source impedance seen by the ADC | 8.0kΩ | R1 ∥ R2 |
-
-### Why `V_REF = 16.5f` is correct here
-
-`getVoltage()` computes:
-
-```
-voltage = (raw / ADC_STEPS) * V_REF
-```
-
-With this divider the single `V_REF = 16.5f` constant is numerically right, because
-3.3V × 5.00 = 16.5V exactly. It is still two physical quantities folded into one
-number — the ADC reference and the divider ratio — so it cannot be trimmed against the
-resistors actually fitted, and changing the pack chemistry or the divider silently
-changes the ADC scaling. Splitting it into `ADC_REF_V = 3.3f` and
-`DIVIDER_RATIO = 5.0f` would keep the same result while making each adjustable on its
-own.
+| Divider output at 16.50 V | approximately 2.755 V | Below the ADC reference |
+| Divider output at 16.80 V | approximately 2.805 V | Full 4S pack is within the ADC range |
+| ADC measurement ceiling | approximately 19.77 V | `V_REF * DIVIDER_RATIO`; not a permitted pack operating voltage |
+| Nominal ADC step at the pack | approximately 4.83 mV | `V_REF * DIVIDER_RATIO / ADC_STEPS`; not measurement accuracy |
+| Divider drain at 16.5 V | approximately 276 microamps | About 6.62 mAh per day while connected |
+| Source impedance seen by the ADC | approximately 8.31 kilohms | `R1 * R2 / (R1 + R2)` |
 
 ### Consequences to be aware of
 
-**A fully charged pack saturates the ADC.** At 16.8V the divider puts 3.36V on the pin,
-above the 3.3V reference, so the reading pins at 4095 and reports 16.50V. The top
-0.3V of charge is invisible, and every pack between 16.50V and 16.80V reads identically.
-This also means the over-voltage half of the fault check (`> 16.91V`) can never fire —
-the conversion cannot produce a value that high. Verify 3.36V is within the analog
-pin's absolute maximum rating for the fitted Teensy before flight; if more headroom is
-wanted, raise the ratio (for example 6:1 from 50k/10k) and adjust the scaling constant
-to match.
+**The ADC ceiling and the percentage-map ceiling are different.** A full 16.8 V
+pack can be measured without ADC saturation. `MAX_VOLTAGE` remains 16.5 V because
+it defines the existing percentage map. The upper fault threshold, 16.9125 V, is
+also within the measurable ADC span and can now trigger.
 
-**Use 1% resistors or better.** The code assumes exactly 5.00:1, so any divider error
-appears directly as a voltage error:
+**Verify the assembled divider against a meter.** Resistor tolerance, reference
+voltage error and ADC acquisition affect accuracy. Keep `R1`, `R2` and `V_REF`
+consistent with the hardware. The nominal 12-bit step is not an accuracy guarantee.
 
-| Resistor tolerance | Worst-case ratio | A 16.50V pack reads |
+**Check settling and switching noise.** The divider's source impedance is about
+8.31 kilohms. Validate voltage readings when switching between ADC channels and
+when the ESCs operate. If a reservoir/filter capacitor is needed on the voltage
+input, it belongs across the lower resistor, **R1**, from the input to ground.
+
+**The divider draws current while connected across the pack.** At 16.5 V this
+is about 276 microamps, or 46.4 mAh per week. Disconnect the pack for storage.
+
+## ACS72981LLRATR-100U3 Current Monitor
+
+This is the **3.3 V, unidirectional 0-100 A** sensor variant. At nominal supply,
+its output is 0.33 V at zero current and increases by 26.4 mV/A, reaching 2.97 V
+at 100 A. Both the zero output and sensitivity scale with sensor supply voltage.
+See the [Allegro datasheet, X100U3 characteristics on page 12](https://www.allegromicro.com/-/media/files/datasheets/acs72981-datasheet.pdf#page=12).
+
+### Connections
+
+| Connection | Wiring |
+| :--- | :--- |
+| Sensor `VCC` | Regulated 3.3 V; `CURRENT_SUPPLY_V` must match the actual supply |
+| Sensor signal `GND` | Controller ground |
+| Sensor `VIOUT` | A separate ADC input assigned to `CURRENT_PIN`; no battery divider scaling |
+| Primary current path `IP+` to `IP-` | In series with the monitored feed, with discharge current flowing in the positive direction |
+
+Place the sensor before the load branches if it should measure total battery
+current. Branch placement measures only that branch. Confirm carrier wiring,
+decoupling, filtering, conductor sizing and cooling against the actual assembly;
+the 100 A measurement range alone does not establish its continuous thermal rating.
+Keep the analog input within the controller's 0-3.3 V range.
+
+### Variables
+
+| Variable | Value or definition | Meaning |
 | :--- | :--- | :--- |
-| 5% | 5.42:1 | 15.22V (−7.8%) |
-| 1% | 5.08:1 | 16.24V (−1.6%) |
-| 0.1% | 5.01:1 | 16.47V (−0.2%) |
+| `CURRENT_PIN` | `-1` | Placeholder; disables current reads until an ADC input is assigned |
+| `CURRENT_SUPPLY_V` | 3.3 V | Actual sensor supply used by the conversion |
+| `CURRENT_NOMINAL_SUPPLY_V` | 3.3 V | Supply at which nominal sensitivity is specified |
+| `CURRENT_NOMINAL_SENSITIVITY` | 0.0264 V/A | Sensitivity at nominal supply; adjustable after calibration |
+| `CURRENT_OFFSET_TRIM_V` | 0 V | Additive correction to expected zero-current output |
+| `CURRENT_ZERO_V` | `CURRENT_SUPPLY_V / 10 + CURRENT_OFFSET_TRIM_V` | Expected zero-current output |
+| `CURRENT_SENSITIVITY` | `CURRENT_NOMINAL_SENSITIVITY * CURRENT_SUPPLY_V / CURRENT_NOMINAL_SUPPLY_V` | Supply-adjusted volts per amp |
+| `MIN_CURRENT`, `MAX_CURRENT` | 0 A, 100 A | Nominal measurement range |
+| `CURRENT_VALIDITY_MARGIN_A` | 5 A | Software plausibility allowance; verify on the bench |
+| `MIN_VALID_CURRENT`, `MAX_VALID_CURRENT` | -5 A, 105 A | Inclusive software plausibility bounds |
+| `CURRENT_ALPHA` | `1 / 16` | Independent current filter weight |
 
-With 5% parts a full pack can be misreported as `MIDPOINT`, since the state bands are
-only ~0.68V wide. Stacking four resistors for R1 helps slightly — independent
-tolerances partly average out — but it does not substitute for specifying the part.
-After assembly, measure the pack with a meter and compare against the reported voltage;
-if they disagree, trim the scaling constant rather than assuming the nominal ratio.
+`V_REF` and `ADC_STEPS` are shared with the voltage conversion. Sensor supply and
+ADC reference are separate quantities even when both nominally equal 3.3 V.
 
-**The 8kΩ source impedance is high for a 12-bit conversion.** The ADC's sampling
-capacitor has to charge through that impedance within the sample window, and high
-source impedance shows up as readings that sag toward zero. A small capacitor
-(0.1µF is typical) across R2 gives the sampler a local charge reservoir and also
-low-pass filters switching noise from the ESCs. This is a recommendation, not a
-measured requirement — if it is omitted, check the reported voltage against a meter
-before trusting it.
+### Formulas
 
-**The divider draws current whenever the breaker is switched on.** 330µA is negligible in
-flight. A pack left connected for a week loses roughly 55mAh.
-Disconnect the pack for storage.
+```text
+CURRENT_ZERO_V = CURRENT_SUPPLY_V / 10 + CURRENT_OFFSET_TRIM_V
+CURRENT_SENSITIVITY = CURRENT_NOMINAL_SENSITIVITY * CURRENT_SUPPLY_V / CURRENT_NOMINAL_SUPPLY_V
+
+sensorVoltage = (float(rawCurrent) / ADC_STEPS) * V_REF
+currentAmps = (sensorVoltage - CURRENT_ZERO_V) / CURRENT_SENSITIVITY
+
+rollingCurrent = currentAmps                            (first usable sample)
+rollingCurrent += CURRENT_ALPHA * (currentAmps - rollingCurrent)  (later samples)
+```
+
+Unlike the voltage calculation, the current calculation does not use
+`DIVIDER_RATIO`. With nominal settings:
+
+| Sensor output | Calculated current |
+| :--- | :--- |
+| 0.330 V | 0 A |
+| 1.650 V | 50 A |
+| 2.970 V | 100 A |
+
+The nominal ADC increment corresponds to approximately 0.0305 A per code. Actual
+accuracy is limited by sensor error, noise, supply/reference error and calibration.
+
+### Availability and Invalid Samples
+
+Always check `Battery::isCurrentValid()` before using `Battery::getCurrent()`.
+
+| Condition | `getCurrent()` | `isCurrentValid()` |
+| :--- | :--- | :--- |
+| Before setup, or `CURRENT_PIN = -1` | 0 A | false |
+| Configured, but no usable sample yet | 0 A | false |
+| Latest sample passes checks | Cached rolling current | true |
+| Latest sample fails checks | Last good value, or 0 A if none | false |
+
+Each sample is rejected before filtering if its ADC code is at either rail
+(`<= 0` or `>= 4095`), or its calculated current is outside -5 to 105 A. Invalid
+samples never enter the average. Recovery starts the filter from the first usable
+reading so an old value does not delay recovery.
+
+The 5 A allowance is a software plausibility choice for noise and gain/offset
+error, **not** a datasheet accuracy specification, an overcurrent threshold, or
+an extension of the calibrated 0-100 A range. Small negative readings are retained
+to avoid positive bias from clipping noise at zero; they do not establish accurate
+reverse-current measurement. A disconnected, floating input can produce plausible
+readings, so this check cannot detect every wiring fault. Validity describes the
+latest attempted sample and does not include a separate sample-age timeout.
+
+Current configuration and validity are independent of voltage. An unassigned or
+invalid current input does not change `BatteryStates`, prevent voltage updates,
+or fail startup. `setupComplete()` continues to report voltage configuration only.
+An unassigned voltage input likewise does not prevent a configured current input
+from sampling; voltage then returns zero and its battery state is `FAULT_ERROR`.
+
+### Calibration and Bench Checks
+
+There is no automatic startup zeroing: electronics and ESCs can draw real current
+even when disarmed. With the sensor powered and **zero current through its primary
+conductor**, measure the output and set:
+
+```text
+CURRENT_OFFSET_TRIM_V = measuredZeroOutput - CURRENT_SUPPLY_V / 10
+```
+
+Then apply a known load and compare against a suitable reference meter. If a gain
+correction is needed, derive the sensitivity from:
+
+```text
+measuredSensitivity = (loadedOutput - measuredZeroOutput) / referenceCurrent
+CURRENT_NOMINAL_SENSITIVITY = measuredSensitivity * CURRENT_NOMINAL_SUPPLY_V / CURRENT_SUPPLY_V
+```
+
+These are compile-time adjustments, not values stored in flash by a calibration
+command. Check zero, a known load, channel settling, invalid inputs and recovery,
+and operation with ESC switching noise. Use simulated ADC inputs to verify
+0/50/100 A conversion without requiring a 100 A bench load. Check current input
+filtering on the actual hardware; digital smoothing alone does not prevent aliasing.
+The sample interval and filter make this a monitor, not fast overcurrent protection.
 
 ## Battery Voltage Specifications & Safety Guide
 
@@ -115,7 +216,7 @@ This implementation monitors a standard **4S LiPo battery** configured with cust
 operating thresholds mapped to preserve battery health.
 
 * **Nominal Voltage:** 14.8V (3.70V per cell) — reference only, not used in any calculation
-* **Maximum Voltage (100%):** 16.5V (4.125V per cell)
+* **Percentage-map maximum (100%):** 16.5V (4.125V per cell); the ADC can measure higher
 * **Minimum Mapped Voltage (0%):** 13.09V (3.27V per cell)
 * **Fault Tolerance:** Readings below approximately 12.76V or above 16.91V are treated
   as `FAULT_ERROR`, using a 2.5% margin around the mapped voltage limits. Normal
@@ -140,25 +241,26 @@ document.
 `MAXIMUM` names the top band, not a full charge — a pack at 61% of the window reports
 `MAXIMUM`.
 
-`Battery::getPercent()` returns this figure **unclamped**. A voltage inside the fault
-tolerance but below 13.09V produces a negative percentage, down to about −9.6% at the
-lower fault threshold. Callers that need a bounded 0–100 value must clamp it
-themselves. `getBatteryState()` is unaffected, because it range-checks the voltage
-before mapping it.
+`Battery::getPercent()` returns this figure **unclamped**. Within the fault tolerance
+it can range from about -9.6% at the lower fault threshold to 112.1% at the upper
+threshold. A 16.8 V full pack maps to about 108.8%. Callers that need a bounded
+0-100 value must clamp it themselves. `getBatteryState()` range-checks voltage
+before mapping; readings between 16.5 V and the upper fault threshold are `MAXIMUM`.
 
 ### Smoothing
 
-`update()` folds each sample into an exponential moving average with a 16-sample
-weight (`VOLTAGE_ALPHA = 1/16`) rather than reporting instantaneous readings. A LiPo
-sags substantially under throttle, and an unfiltered sample would swing the reported
-state on every load change.
+`update()` uses independent exponential moving averages with a 16-sample weight
+(`VOLTAGE_ALPHA = CURRENT_ALPHA = 1/16`). Each filter is initialized directly from
+its first usable sample. Voltage sag under load and current switching noise are
+smoothed rather than presented as instantaneous readings.
 
-The filter weight is defined in **samples**, so the resulting time constant depends
-entirely on how often `update()` actually takes a reading. `loop()` is free-running and
-calls `update()` every pass, so `update()` self-throttles to one ADC conversion per
-`MIN_SAMPLE_PERIOD_MS` (10 ms). Sixteen samples at that rate gives a filter time
-constant of roughly 160 ms — slow enough to ride out throttle transients, fast enough
-to react to a genuine pack failure well inside the 100 ms telemetry interval.
+The shared timer permits one sample per configured input every
+`MIN_SAMPLE_PERIOD_MS` (10 ms). It restarts after each sampling pass so a delayed
+loop does not cause catch-up bursts. At 100 Hz, the filter time constant is
+`-0.010 / ln(15/16)`, about 155 ms, and a step takes about 465 ms to reach 95%.
+Slower loop servicing increases those times. Filtering does not guarantee a response
+within the 100 ms telemetry interval. Current validity checks happen before its
+filter, so a rejected sample sets validity false on that sampling pass.
 
 There is **no hysteresis** on the state thresholds. A pack sitting on a boundary will
 alternate between two adjacent states on successive calls. Anything that triggers an
@@ -171,15 +273,16 @@ itself.
   states during standard flight operations.
 * **Low Battery Alert:** Entering `LOW_BATTERY` (13.78V–14.45V / 20%–40%) signals that
   flight operations should wrap up and the drone should prepare to land immediately.
-* **Critical Battery Boundary:** Discharging into `CRITICAL_BATTERY` (13.77V and below
-  / 20% or less) causes harmful stress to cell health and reduces overall cycle life.
+* **Critical Battery Boundary:** `CRITICAL_BATTERY` is the project's lowest voltage
+  band (20% or less). Follow the pack manufacturer's limits and plan landing;
+  this voltage-only map does not measure individual-cell condition.
 * **Fault Handling:** Voltage readings more than 2.5% below 13.09V or above 16.50V
   return `FAULT_ERROR` to flag hardware disconnects or invalid sensor readings.
   Readings within that tolerance remain `CRITICAL_BATTERY` or `MAXIMUM` as appropriate.
-  `FAULT_ERROR` means the measurement cannot be trusted — it does **not** mean the pack
-  is discharged. In practice only the lower bound can trigger: the 5:1 divider saturates
-  the ADC at 16.50V, so the conversion can never report the 16.91V that the upper bound
-  would need. See [Hardware](#hardware).
+  `FAULT_ERROR` indicates voltage outside the configured window; a deeply discharged
+  pack can also cross the lower bound, so this is not a diagnosis of a wiring fault.
+  Both bounds are reachable with the configured divider. See
+  [Voltage Hardware and Conversion](#voltage-hardware-and-conversion).
 
 ## Integration
 
@@ -189,6 +292,10 @@ itself.
 | [`src/main.cpp`](../../src/main.cpp) | `Battery::update()` every pass through `loop()` |
 | [`src/radio.cpp`](../../src/radio.cpp) | `Battery::getVoltage()` into the `STATUS2` `voltage` field |
 | [`src/usb.cpp`](../../src/usb.cpp) | `Battery::getVoltage()` into the USB telemetry `voltage` field |
+
+`getCurrent()` and `isCurrentValid()` are available to firmware callers. Current is
+not included in USB or radio telemetry. There is no consumed-mAh integration,
+power calculation, current-based state of charge or automatic overcurrent action.
 
 Both telemetry fields are `uint16_t` carrying **millivolts**: the float from
 `getVoltage()` is packed through `Radio::floatToFixedU()` with
