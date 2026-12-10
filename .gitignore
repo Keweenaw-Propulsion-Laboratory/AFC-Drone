@@ -7,4 +7,5 @@ onshape/secrets.json
 */.venv
 .venv-docs/
 docs/.~lock.*
-/site
+.venv-docs/
+site/
