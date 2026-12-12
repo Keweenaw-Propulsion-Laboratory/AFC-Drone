@@ -5,6 +5,7 @@
 .vscode/ipch
 onshape/secrets.json
 */.venv
+.venv-docs/
 docs/.~lock.*
 .venv-docs/
 site/
