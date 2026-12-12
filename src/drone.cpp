@@ -177,9 +177,10 @@ static void updateNeoLights(
     static Adafruit_NeoPixel pixels(NEOPIXEL_COUNT, NEOPIXEL_DATA_PIN, NEOPIXEL_TYPE);
     static bool initialized = false;
     if (!initialized) {
-        if (pixels.numPixels() != NEOPIXEL_COUNT || !pixels.begin()) {
+        if (pixels.numPixels() != NEOPIXEL_COUNT) {
             return;
         }
+        pixels.begin();
         initialized = true;
     }
 
@@ -230,7 +231,7 @@ static void updateNeoLights(
                 // sine8() reaches its minimum at phase 192, so each cycle starts
                 // at the configured brightness floor rather than halfway up the wave.
                 const uint8_t angle = static_cast<uint8_t>(192U + phaseMs * 256U / pulseMs);
-                uint8_t envelope = Adafruit_NeoPixel::sine8(angle);
+                uint8_t envelope = pixels.sine8(angle);
                 const uint8_t floor = light.minimumBrightness < light.brightness
                     ? light.minimumBrightness : light.brightness;
                 if (floor > 0) {
